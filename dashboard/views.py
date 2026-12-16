@@ -5,7 +5,7 @@ import datetime
 
 from dateutil.relativedelta import relativedelta
 
-from django.db.models import Count, Sum
+from django.db.models import Count, Q, Sum
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 from django.views import generic
@@ -51,14 +51,17 @@ class DashboardView(auth_mixins.LoginRequiredMixin, generic.TemplateView):
         month = self.get_requested_month(now)
         # "Active instance" is defined once, by the model manager. An instance
         # that changed IP address is registered again under the same hostname,
-        # so count hostnames, each one with the version of its latest row.
-        version_by_hostname = dict(
+        # so count hostnames, each one through its latest row.
+        latest_pk_by_hostname = dict(
             models.ModoboaInstance.objects.active()
             .order_by("last_request")
-            .values_list("hostname", "known_version")
+            .values_list("hostname", "pk")
         )
-        version_counts = collections.Counter(version_by_hostname.values())
-        active_instances = len(version_by_hostname)
+        active = models.ModoboaInstance.objects.filter(
+            pk__in=latest_pk_by_hostname.values())
+        version_counts = collections.Counter(
+            active.values_list("known_version", flat=True))
+        active_instances = len(latest_pk_by_hostname)
         # Group patch releases by series: counted one by one, the releases
         # of a recent series split its instances and drop out of the top.
         series_counts = collections.Counter()
@@ -104,16 +107,19 @@ class DashboardView(auth_mixins.LoginRequiredMixin, generic.TemplateView):
         new_instances_this_month = sum(day_counts.values())
         prev_month = (month - relativedelta(months=1)).strftime("%m%Y")
         next_month = (month + relativedelta(months=1)).strftime("%m%Y")
-        counters = models.ModoboaInstance.objects.all().aggregate(
-            total=Count("pk"),
-            domain_counter=Sum("domain_counter"),
-            mailbox_counter=Sum("mailbox_counter"),
-            alias_counter=Sum("alias_counter"),
+        # Dead instances and stale rows keep their last values forever, so
+        # only active instances are summed; "total" stays all-time.
+        counters = active.aggregate(
+            domain_counter=Sum("domain_counter", default=0),
+            mailbox_counter=Sum("mailbox_counter", default=0),
+            alias_counter=Sum("alias_counter", default=0),
         )
+        counters["total"] = models.ModoboaInstance.objects.count()
 
         extension_counters = []
         extensions = models.ModoboaExtension.objects.extensions().annotate(
-            total=Count("modoboainstance"))
+            total=Count("modoboainstance", filter=Q(
+                modoboainstance__in=latest_pk_by_hostname.values())))
         for extension in extensions:
             extension_counters.append([str(extension.name), extension.total])
 
